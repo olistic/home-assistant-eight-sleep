@@ -3,6 +3,8 @@ import time
 import unittest
 from unittest.mock import patch, AsyncMock, MagicMock
 
+import httpx
+
 # Attempt to import from the custom_components structure
 # This might need adjustment based on how tests are run and PYTHONPATH
 from custom_components.eight_sleep.pyEight.eight import EightSleep
@@ -70,6 +72,23 @@ class TestAuth(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("Auth request failed with status code: 400", str(cm.exception))
         self.assertIn("{'error': 'bad_request'}", str(cm.exception))
+
+    @patch('custom_components.eight_sleep.pyEight.eight.httpx.AsyncClient')
+    async def test_get_auth_network_error(self, MockAsyncClient):
+        # A DNS failure right after a power cut must surface as RequestError,
+        # which setup turns into ConfigEntryNotReady so Home Assistant retries.
+        mock_httpx_instance = MockAsyncClient.return_value
+        mock_httpx_instance.post = AsyncMock(
+            side_effect=httpx.ConnectError("[Errno -3] Temporary failure in name resolution")
+        )
+
+        eight = EightSleep(self.email, self.password, self.timezone)
+
+        with self.assertRaises(RequestError) as cm:
+            await eight._get_auth()
+
+        self.assertIn("name resolution", str(cm.exception))
+        self.assertIsInstance(cm.exception.__cause__, httpx.ConnectError)
 
     # Test for EightSleep.start() which includes auth and subsequent calls
     @patch('custom_components.eight_sleep.pyEight.eight.ClientSession') # Mocks aiohttp session
