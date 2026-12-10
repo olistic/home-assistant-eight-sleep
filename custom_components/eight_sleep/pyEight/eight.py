@@ -349,16 +349,25 @@ class EightSleep:
         Each user is updated independently so that a transient API failure
         for one user (e.g. 504, 500) does not abort the entire coordinator
         update and silently freeze listeners for all users.
+
+        When every user fails, the cloud is down: raise, so the coordinator
+        marks its entities unavailable instead of keeping stale values.
         """
+        last_error: Exception | None = None
+        updated = 0
         for user in self.users.values():
             try:
                 await user.update_user()
+                updated += 1
             except Exception as err:
+                last_error = err
                 _LOGGER.warning(
                     "Failed to update user %s: %s — continuing with other users",
                     user.user_id,
                     err,
                 )
+        if last_error is not None and updated == 0:
+            raise RequestError(f"Failed to update every user: {last_error}") from last_error
         await self.update_maintenance_insert()
 
     async def update_base_data(self) -> None:
