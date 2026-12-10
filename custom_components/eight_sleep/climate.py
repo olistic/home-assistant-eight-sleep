@@ -115,6 +115,8 @@ class EightSleepThermostat(EightSleepBaseEntity, ClimateEntity, RestoreEntity):
         self._hvac_mode_task: asyncio.Task[Any] | None = None
         self._hvac_mode_task_mode: HVACMode | None = None
         self._hass = hass
+        # A temperature set while the side was off, applied at the next turn-on.
+        self._off_setpoint: float | None = None
         # Set temperature ranges based on Home Assistant config
         if self.native_temperature_unit == UnitOfTemperature.CELSIUS:
             self._attr_min_temp = MIN_TEMP_C
@@ -356,14 +358,13 @@ class EightSleepThermostat(EightSleepBaseEntity, ClimateEntity, RestoreEntity):
                 if request_id == self._pending_hvac_mode_request_id:
                     self._pending_hvac_mode_request_complete = True
 
-                if hvac_mode != HVACMode.OFF:
-                    # Restore the target temperature if we have one
-                    if self._attr_native_target_temperature is not None:
-                        _LOGGER.debug(
-                            "Turn On: Restoring target temperature to %s",
-                            self._attr_native_target_temperature,
-                        )
-                        await self._async_apply_heating_level(self._attr_native_target_temperature)
+                # The last known target is the level the side last ran at (often the
+                # alarm's warm-up), not Autopilot's current one; re-applying it would
+                # override Autopilot. Only apply a temperature asked for while off.
+                if hvac_mode != HVACMode.OFF and self._off_setpoint is not None:
+                    _LOGGER.debug("Turn On: applying %s set while off", self._off_setpoint)
+                    await self._async_apply_heating_level(self._off_setpoint)
+                    self._off_setpoint = None
 
             # Refresh state
             await self.coordinator.async_request_refresh()
@@ -407,6 +408,7 @@ class EightSleepThermostat(EightSleepBaseEntity, ClimateEntity, RestoreEntity):
         async with self._command_lock:
             if self._should_defer_temperature():
                 _LOGGER.debug("Set Temperature (OFF): storing %s without powering on", temperature)
+                self._off_setpoint = temperature
                 self.async_write_ha_state()
                 return
             await self._async_apply_heating_level(temperature)
