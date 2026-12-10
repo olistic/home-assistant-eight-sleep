@@ -115,6 +115,8 @@ class EightSleepThermostat(EightSleepBaseEntity, ClimateEntity, RestoreEntity):
         self._hvac_mode_task: asyncio.Task[Any] | None = None
         self._hvac_mode_task_mode: HVACMode | None = None
         self._hass = hass
+        # A temperature set while the side was off, applied at the next turn-on.
+        self._off_setpoint: float | None = None
         # Set temperature ranges based on Home Assistant config
         if self.native_temperature_unit == UnitOfTemperature.CELSIUS:
             self._attr_min_temp = MIN_TEMP_C
@@ -208,24 +210,9 @@ class EightSleepThermostat(EightSleepBaseEntity, ClimateEntity, RestoreEntity):
     @property
     def native_target_temperature(self) -> float | None:
         """Return the temperature we try to reach."""
-        # If the device is OFF, show the last known user/autopilot target
-        # instead of the API's reported "0" (27C).
-        # When OFF, prefer the stored target temperature; if none, fall back to Autopilot schedule
+        # The API reports "0" (27C) while off, so show what turning on will aim for.
         if self.hvac_mode == HVACMode.OFF:
-            if self._attr_native_target_temperature is not None:
-                _LOGGER.debug(f"Target Temp (OFF): Returning stored value {self._attr_native_target_temperature}")
-                return self._attr_native_target_temperature
-            # Try Autopilot temperature via user helper
-            if self._user_obj:
-                autopilot_temp = self._user_obj.get_autopilot_target_temp(
-                    unit=convert_hass_temp_unit_to_pyeight_temp_unit(self.native_temperature_unit)
-                )
-                if autopilot_temp is not None:
-                    _LOGGER.debug(f"Target Temp (OFF): Returning Autopilot value {autopilot_temp}")
-                    return autopilot_temp
-            # Fallback to stored (may be None)
-            _LOGGER.debug("Target Temp (OFF): No stored or Autopilot value, returning None")
-            return None
+            return self._off_target_temperature()
 
         # Otherwise, trust the API (which handles Autopilot changes)
         heating_level_key = f"{self._user_obj.corrected_side_for_key}TargetHeatingLevel"
@@ -246,6 +233,33 @@ class EightSleepThermostat(EightSleepBaseEntity, ClimateEntity, RestoreEntity):
     current_temperature = native_current_temperature
     target_temperature = native_target_temperature
 
+    def _off_target_temperature(self) -> float | None:
+        """Return the level turning on will aim for: one set while off, else Autopilot's."""
+        if self._off_setpoint is not None:
+            return self._off_setpoint
+        if self._user_obj:
+            autopilot_temp = self._user_obj.get_autopilot_target_temp(
+                unit=convert_hass_temp_unit_to_pyeight_temp_unit(self.native_temperature_unit)
+            )
+            if autopilot_temp is not None:
+                return autopilot_temp
+        return self._attr_native_target_temperature
+
+    def _is_echo(self, temperature: float) -> bool:
+        """Return True for a temperature that only repeats the one shown while off.
+
+        HomeKit sends the displayed temperature along with every power change.
+        Taking that as a request would pin the side to an old level and
+        override Autopilot. A turn-on stays pending until the API confirms it.
+        """
+        if self._pending_hvac_mode == HVACMode.OFF:
+            return True
+        off_or_turning_on = (
+            self._api_hvac_mode == HVACMode.OFF
+            or self._pending_hvac_mode == HVACMode.HEAT_COOL
+        )
+        return off_or_turning_on and temperature == self._off_target_temperature()
+
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
         if (
@@ -260,6 +274,9 @@ class EightSleepThermostat(EightSleepBaseEntity, ClimateEntity, RestoreEntity):
         # Skip while a power command is pending: stale API values must not clobber a
         # setpoint the user just requested.
         if self._pending_hvac_mode is None and self._api_hvac_mode != HVACMode.OFF:
+            # Turned on elsewhere (the app, the schedule, the side_on service): a
+            # temperature set while off no longer applies, and must not surface days later.
+            self._off_setpoint = None
             heating_level_key = f"{self._user_obj.corrected_side_for_key}TargetHeatingLevel"
             raw_target_temp = self._eight.device_data.get(heating_level_key)
             if raw_target_temp is not None:
@@ -356,14 +373,13 @@ class EightSleepThermostat(EightSleepBaseEntity, ClimateEntity, RestoreEntity):
                 if request_id == self._pending_hvac_mode_request_id:
                     self._pending_hvac_mode_request_complete = True
 
-                if hvac_mode != HVACMode.OFF:
-                    # Restore the target temperature if we have one
-                    if self._attr_native_target_temperature is not None:
-                        _LOGGER.debug(
-                            "Turn On: Restoring target temperature to %s",
-                            self._attr_native_target_temperature,
-                        )
-                        await self._async_apply_heating_level(self._attr_native_target_temperature)
+                # The last known target is the level the side last ran at (often the
+                # alarm's warm-up), not Autopilot's current one; re-applying it would
+                # override Autopilot. Only apply a temperature asked for while off.
+                if hvac_mode != HVACMode.OFF and self._off_setpoint is not None:
+                    _LOGGER.debug("Turn On: applying %s set while off", self._off_setpoint)
+                    await self._async_apply_heating_level(self._off_setpoint)
+                    self._off_setpoint = None
 
             # Refresh state
             await self.coordinator.async_request_refresh()
@@ -392,9 +408,6 @@ class EightSleepThermostat(EightSleepBaseEntity, ClimateEntity, RestoreEntity):
             )
             temperature = None
 
-        if temperature is not None:
-            self._attr_native_target_temperature = temperature
-
         if requested_hvac_mode is not None:
             await self.async_set_hvac_mode(requested_hvac_mode)
             self.async_write_ha_state()
@@ -405,8 +418,13 @@ class EightSleepThermostat(EightSleepBaseEntity, ClimateEntity, RestoreEntity):
             return
 
         async with self._command_lock:
+            # Checked under the lock, so a power change sent alongside has been applied.
+            if self._is_echo(temperature):
+                _LOGGER.debug("Set Temperature: ignoring %s, the temperature already shown", temperature)
+                return
             if self._should_defer_temperature():
                 _LOGGER.debug("Set Temperature (OFF): storing %s without powering on", temperature)
+                self._off_setpoint = temperature
                 self.async_write_ha_state()
                 return
             await self._async_apply_heating_level(temperature)
