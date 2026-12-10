@@ -300,12 +300,17 @@ class EightSleep:
         if not self._httpx_client:
             self._httpx_client = httpx.AsyncClient()
 
-        response = await self._httpx_client.post(
-            AUTH_URL,
-            headers=DEFAULT_AUTH_HEADERS,
-            json=data,
-            timeout=DEFAULT_TIMEOUT,
-        )
+        try:
+            response = await self._httpx_client.post(
+                AUTH_URL,
+                headers=DEFAULT_AUTH_HEADERS,
+                json=data,
+                timeout=DEFAULT_TIMEOUT,
+            )
+        except httpx.HTTPError as err:
+            # As RequestError, setup raises ConfigEntryNotReady and Home Assistant
+            # retries; any other exception fails the entry for good.
+            raise RequestError(f"Auth request failed: {err}") from err
         if response.status_code == 200:
             access_token_str = response.json()["access_token"]
             expiration_seconds_int = (
