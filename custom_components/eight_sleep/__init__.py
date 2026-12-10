@@ -33,6 +33,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
+    UpdateFailed,
 )
 
 from .const import DOMAIN, NAME_MAP
@@ -156,12 +157,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         update_interval=DEVICE_SCAN_INTERVAL,
         update_method=eight.update_device_data,
     )
+
+    async def update_user_data() -> None:
+        # UpdateFailed logs once per outage; any other exception logs a traceback every poll.
+        try:
+            await eight.update_user_data()
+        except RequestError as err:
+            raise UpdateFailed(str(err)) from err
+
     user_coordinator: DataUpdateCoordinator = DataUpdateCoordinator(
         hass,
         _LOGGER,
         name=f"{DOMAIN}_user",
         update_interval=USER_SCAN_INTERVAL,
-        update_method=eight.update_user_data,
+        update_method=update_user_data,
     )
     base_coordinator: DataUpdateCoordinator = DataUpdateCoordinator(
         hass,
